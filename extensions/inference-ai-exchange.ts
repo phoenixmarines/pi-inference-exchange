@@ -330,7 +330,18 @@ function preferFromEnv(): PreferLayer | undefined {
  * git/npm package roots when a bundled runtime evaluates the module without a
  * file URL (data: URL), which would defeat a relative path.
  */
+/**
+ * Candidate locations, resolved ONCE per process.
+ *
+ * This used to walk the agent `git`/`npm` trees on every call, and catalog load
+ * calls it once per model (712+) — recursing into another package's committed
+ * `node_modules` (pi-web-access-exa ships a 63MB tree) made `readdir` 72% of a
+ * CPU profile and startup took ~28s. One discovery pass costs tens of ms; per-
+ * call cost afterwards is a single file stats.
+ */
+let bundledCandidates: string[] | undefined;
 function bundledPreferCandidates(): string[] {
+	if (bundledCandidates) return bundledCandidates;
 	const candidates: string[] = [];
 	const fromModule = fileURLToPathSafe(import.meta.url);
 	if (fromModule) {
@@ -340,7 +351,7 @@ function bundledPreferCandidates(): string[] {
 	for (const root of [path.join(getAgentDir(), "git"), path.join(getAgentDir(), "npm")]) {
 		candidates.push(...walkForPackageFile(root, BUNDLED_PREFER_FILE));
 	}
-	return candidates;
+	return (bundledCandidates = [...new Set(candidates)]);
 }
 
 /** Find `fileName` inside a `pi-inference-exchange` package dir, depth-capped. */
@@ -372,12 +383,38 @@ function walkForPackageFile(dir: string, fileName: string, depth = 4): string[] 
 	return out;
 }
 
-function existingBundledPrefer(): string | undefined {
-	for (const candidate of bundledPreferCandidates()) {
-		if (fs.existsSync(candidate)) return candidate;
+/**
+ * The bundled preference file on disk, or undefined.
+ *
+ * Discovery runs once per process (memo states below): the hot path calls this
+ * for every model in a catalog refresh and on every request header, so it must
+ * cost at most one `stat`, never a tree scan. A negative result is remembered
+ * (installed-after-start needs a restart); a positive path that stops existing
+ * (package swapped mid-run) triggers one re-discovery.
+ */
+let bundledResolved = false;
+let bundledPath: string | undefined;
+
+function isRegularFile(file: string): boolean {
+	try {
+		return fs.statSync(file).isFile();
+	} catch {
+		return false;
 	}
-	return undefined;
 }
+
+function existingBundledPrefer(): string | undefined {
+	if (!bundledResolved) {
+		bundledPath = bundledPreferCandidates().find(isRegularFile);
+		bundledResolved = true;
+	} else if (bundledPath && !isRegularFile(bundledPath)) {
+		// The memoized file vanished (its package was re-installed/removed): find
+		// the new location instead of going blind for the rest of the session.
+		bundledCandidates = undefined;
+		bundledPath = bundledPreferCandidates().find(isRegularFile);
+		if (!bundledPath) return undefined;
+	}
+	return bundledPath;
 
 /** jiti gives extensions a data: URL; return undefined so a fallback applies. */
 function fileURLToPathSafe(url: unknown): string | undefined {
