@@ -50,6 +50,12 @@ const KEY_ENV_FALLBACK = "LIQUID_API_KEY";
 const CAP_ENV = "ARCHITECT_CAP_USD";
 const DEFAULT_CAP_USD = "1.00";
 const PREFER_FILE = "inference-exchange-prefer.json";
+/**
+ * Preference defaults shipped with the package (repo root). The agent-dir
+ * `inference-exchange-prefer.json` — if present — *overrides* it key by key,
+ * so a personal setting never blocks package updates from adding pins.
+ */
+const BUNDLED_PREFER_FILE = "inference-exchange-prefer.json";
 const PREFER_MODELS_ENV = "ARCHITECT_PREFER_MODELS";
 const PREFER_PROVIDERS_ENV = "ARCHITECT_PREFER_PROVIDERS";
 const CACHE_HIT_RATE_ENV = "ARCHITECT_CACHE_HIT_RATE";
@@ -172,18 +178,38 @@ interface ResolvedPreference {
 	matchedBy?: string;
 }
 
-interface LoadedPrefer {
-	/** Human-readable origin, shown by `/exchange-prefer`. */
-	source: string;
-	exists: boolean;
-	/** File mtime the config was parsed from; -1 when the file is absent. */
-	mtimeMs: number;
+/**
+ * One preference source. Layers are resolved strongest first; within a layer,
+ * an exact model key beats a `*` pattern (longest literal span wins between
+ * patterns), and a value that the layer did not declare inherits below.
+ */
+interface PreferLayer {
+	/** How `/exchange-prefer` should name this source. */
+	name: string;
 	byId: Map<string, PreferEntry>;
 	defaultPrefer?: string[];
+	declaredDefault: boolean;
 	defaultCacheHitRate?: number;
+	declaredRate: boolean;
 }
 
-let preferCache: LoadedPrefer | undefined;
+interface PreferState {
+	layers: PreferLayer[]; // strongest first
+	/** File mtimes watched for reload: user file, bundled file (-1 = absent). */
+	mtimes: [number, number];
+	/** Human summary for commands. */
+	source: string;
+	userFile: string;
+	bundledFile: string;
+}
+
+let preferCache: PreferState | undefined;
+/**
+ * Env tier, snapshot once per process. Re-reading env on every rebuild would
+ * freeze env semantics differently from file semantics; files rebuild on
+ * mtime change, env stays stable for the process lifetime.
+ */
+let envLayer: PreferLayer | undefined;
 
 function preferFilePath(): string {
 	return agentFilePath(PREFER_FILE);
@@ -204,9 +230,9 @@ function normalizeRate(value: unknown): number | undefined {
 	return value >= 0 && value <= 1 ? value : undefined;
 }
 
-function preferMtime(): number {
+function fileMtime(file: string): number {
 	try {
-		return fs.statSync(preferFilePath()).mtimeMs;
+		return fs.statSync(file).mtimeMs;
 	} catch {
 		return -1;
 	}
@@ -241,92 +267,233 @@ function patternMatches(pattern: string, id: string): boolean {
 	}
 }
 
-function parsePreferFile(exists: boolean): LoadedPrefer | undefined {
-	if (!exists) return undefined;
+/**
+ * Load preference config from a JSON file. Returns undefined when missing.
+ * `which` labels the file in the source shown by `/exchange-prefer`.
+ */
+function parsePreferFileAt(file: string, which: string): PreferLayer | undefined {
+	if (!fs.existsSync(file)) return undefined;
+	let mtimeMs = -1;
 	try {
-		const parsed = JSON.parse(fs.readFileSync(preferFilePath(), "utf8")) as PreferFile;
+		mtimeMs = fs.statSync(file).mtimeMs;
+	} catch {
+		return undefined;
+	}
+	try {
+		const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as PreferFile;
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
 		const byId = new Map<string, PreferEntry>();
 		for (const [key, value] of Object.entries(parsed.models ?? {})) {
 			if (typeof key === "string" && key.length > 0) byId.set(key, value);
 		}
 		return {
-			source: preferFilePath(),
-			exists: true,
-			mtimeMs: preferMtime(),
+			name: which === "user" ? file : `${file} (bundled with the package)`,
 			byId,
-			defaultPrefer: parsed.default === null || parsed.default === undefined ? undefined : normalizePrefer(parsed.default),
-			defaultCacheHitRate: normalizeRate(parsed.cacheHitRate),
+			// `null` is an explicit "none" and beats a bundled default; an absent
+			// key means "not declared here, take the inherited value".
+			declaredDefault: parsed.default !== undefined,
+			defaultPrefer: parsed.default === null ? undefined : normalizePrefer(parsed.default),
+			declaredRate: parsed.cacheHitRate !== undefined,
+			defaultCacheHitRate: normalizeRate(parsed.cacheHitRate as number),
 		};
 	} catch {
-		// A malformed file must not take the provider down; report it via the command.
-		return { source: `${preferFilePath()} (unreadable — using no preference)`, exists: true, mtimeMs: preferMtime(), byId: new Map() };
+		// A malformed file must not take the provider down.
+		return { name: `${file} (unreadable — ignoring this layer)`, byId: new Map(), declaredDefault: false, declaredRate: false };
 	}
 }
 
-/** Env fallback: one shared provider list across `ARCHITECT_PREFER_MODELS`. */
-function preferFromEnv(): LoadedPrefer {
+/** Env layer — only when the preference env vars are explicitly set (and for
+ * `ARCHITECT_CACHE_HIT_RATE` when set); otherwise the bundled file owns the
+ * defaults, so package updates can change them. */
+function preferFromEnv(): PreferLayer | undefined {
 	const byId = new Map<string, PreferEntry>();
-	for (const id of csvSetting(PREFER_MODELS_ENV, DEFAULT_PREFER_MODELS)) byId.set(id, preferProviders());
-	const rawRate = process.env[CACHE_HIT_RATE_ENV];
-	const effective = rawRate === undefined ? DEFAULT_CACHE_HIT_RATE : rawRate.trim();
+	const envConfigured = envValue(PREFER_MODELS_ENV) !== undefined || envValue(PREFER_PROVIDERS_ENV) !== undefined;
+	if (envConfigured) {
+		for (const id of csvSetting(PREFER_MODELS_ENV, DEFAULT_PREFER_MODELS)) byId.set(id, preferProviders());
+	}
+	const rawRate = envValue(CACHE_HIT_RATE_ENV);
+	const rate = rawRate === undefined ? undefined : normalizeRate(Number.parseFloat(rawRate));
+	if (byId.size === 0 && rate === undefined) return undefined;
 	return {
-		source: `environment (${PREFER_MODELS_ENV} x ${PREFER_PROVIDERS_ENV})`,
-		exists: false,
-		mtimeMs: preferMtime(),
+		name: `environment (${[envConfigured ? `${PREFER_MODELS_ENV} / ${PREFER_PROVIDERS_ENV}` : null, rawRate !== undefined ? CACHE_HIT_RATE_ENV : null].filter(Boolean).join(", ")})`,
 		byId,
-		defaultCacheHitRate: effective === "" ? undefined : normalizeRate(Number.parseFloat(effective)),
+		declaredDefault: false,
+		declaredRate: rawRate !== undefined && rate !== undefined,
+		defaultCacheHitRate: rate,
 	};
 }
 
-/** Re-read the preference file. Call on refresh and from commands, not per model. */
-function reloadPrefer(): LoadedPrefer {
-	const parsed = parsePreferFile(fs.existsSync(preferFilePath()));
-	preferCache = parsed ?? preferFromEnv();
-	return preferCache;
-}
-
-/** Re-read the preference file when it changed, so edits apply without a restart. */
-function currentPrefer(): LoadedPrefer {
-	const mtime = preferMtime();
-	if (!preferCache || preferCache.mtimeMs !== mtime) return reloadPrefer();
-	return preferCache;
-}
-
-function resolvePreference(modelId: string): ResolvedPreference {
-	const config = currentPrefer();
-	const exact = config.byId.get(modelId);
-	if (exact !== undefined) {
-		const { prefer, rate, optedOut } = entryParts(exact);
-		return {
-			providers: prefer ?? [],
-			cacheHitRate: optedOut ? rate : (rate ?? config.defaultCacheHitRate),
-			matchedBy: modelId,
-		};
+/**
+ * Bundled defaults ship with the package (repo root) so preference changes
+ * arrive through `pi update --extensions`. Resolve by import.meta first (works
+ * for local and most installs); fall back to a search under the agent dir's
+ * git/npm package roots when a bundled runtime evaluates the module without a
+ * file URL (data: URL), which would defeat a relative path.
+ */
+function bundledPreferCandidates(): string[] {
+	const candidates: string[] = [];
+	const fromModule = fileURLToPathSafe(import.meta.url);
+	if (fromModule) {
+		// Layout: <package> / extensions / inference-ai-exchange.ts → root is one up.
+		candidates.push(path.resolve(path.dirname(fromModule), "..", BUNDLED_PREFER_FILE));
 	}
+	for (const root of [path.join(getAgentDir(), "git"), path.join(getAgentDir(), "npm")]) {
+		candidates.push(...walkForPackageFile(root, BUNDLED_PREFER_FILE));
+	}
+	return candidates;
+}
 
-	// Most specific pattern wins: longest literal span, exact beats pattern above.
-	let bestKey: string | undefined;
+/** Find `fileName` inside a `pi-inference-exchange` package dir, depth-capped. */
+function walkForPackageFile(dir: string, fileName: string, depth = 4): string[] {
+	const out: string[] = [];
+	let entries: fs.Dirent[];
+	try {
+		entries = fs.readdirSync(dir, { withFileTypes: true });
+	} catch {
+		return out;
+	}
+	for (const entry of entries) {
+		if (depth <= 0) break;
+		if (!entry.isDirectory()) continue;
+		// Package dir by its install name (e.g. .../git/github.com/<owner>/
+		// pi-inference-exchange/); the preference file sits at its root. The
+		// `pi-inference-exchange` directory itself also matches the recursion below.
+		const full = path.join(dir, entry.name);
+		if (!entry.name.startsWith(".")) {
+			const hit = path.join(full, fileName);
+			if (entry.name.includes("inference-exchange") && fs.existsSync(hit) && fs.statSync(hit).isFile()) {
+				out.push(hit);
+				if (out.length >= 4) break;
+			}
+		}
+		out.push(...walkForPackageFile(full, fileName, depth - 1));
+		if (out.length >= 4) break;
+	}
+	return out;
+}
+
+function existingBundledPrefer(): string | undefined {
+	for (const candidate of bundledPreferCandidates()) {
+		if (fs.existsSync(candidate)) return candidate;
+	}
+	return undefined;
+}
+
+/** jiti gives extensions a data: URL; return undefined so a fallback applies. */
+function fileURLToPathSafe(url: unknown): string | undefined {
+	const href = String(url ?? "");
+	if (!href.startsWith("file:")) return undefined;
+	try {
+		const parsed = new URL(href);
+		// Windows: /C:/… → C:/…
+		return decodeURIComponent(parsed.pathname).replace(/^\/(.:)/, "$1");
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Layer rules (settled semantics, applied in tier order — user file, then
+ * env-vars layer, then the bundled file that ships with the package):
+ *
+ *   exact key beat a `*` pattern inside one tier (longest literal span wins
+ *   between patterns). First tier that MATCHES decides everything for that
+ *   model — continuation only happens when the tier is silent:
+ *
+ *     entry hits: prefer list AND cache rate come from that single entry
+ *       (inline cacheHitRate -- or the tier's declared top-level rate when the
+ *       entry carries no rate -- never a rate from another tier);
+ *     `[ ]` (array entry): pinned off. No prefer list, no inherited rate.
+ *     no entry hit on any tier: walk tiers for an explicit non-null `default`;
+ *     a tier declaring `default: null` ends that walk (explicit "none").
+ *
+ * Tie to the original design: a bundle update can advance defaults (new pins,
+ * cache rates) while personal preference files only need to record actual
+ * overrides on top.
+ */
+function reloadPrefer(): PreferState {
+	const userFile = preferFilePath();
+	const bundledFile = existingBundledPrefer();
+	const mtimes: [number, number] = [fileMtime(userFile), bundledFile ? fileMtime(bundledFile) : -1];
+	const stages: PreferLayer[] = [];
+	const parsedUser = parsePreferFileAt(userFile, "user");
+	if (parsedUser) stages.push(parsedUser);
+	// Env layer: snapshot once per process, because reading env on every rebuild
+	// would change meaning mid-session; preference file edits rebuild only file tiers.
+	envLayer ??= preferFromEnv();
+	if (envLayer) stages.push(envLayer);
+	const parsedBundled = bundledFile ? parsePreferFileAt(bundledFile, "bundled") : undefined;
+	if (parsedBundled) stages.push(parsedBundled);
+	return {
+		stages,
+		mtimes,
+		userFile,
+		bundledFile: bundledFile ?? bundledPreferCandidates()[0] ?? undefined,
+	};
+}
+
+function currentPrefer(): PreferState {
+	const userFile = preferFilePath();
+	const bundledFile = existingBundledPrefer();
+	const mtimes: [number, number] = [fileMtime(userFile), bundledFile ? fileMtime(bundledFile) : -1];
+	if (!preferCache || preferCache.mtimes[0] !== mtimes[0] || preferCache.mtimes[1] !== mtimes[1]) {
+		return reloadPrefer();
+	}
+	return preferCache;
+}
+
+/** Best pattern inside one tier: longest literal (`*` stripped) wins; exact already handled. */
+function bestPatternKey(keys: Iterable<string>, id: string): string | undefined {
+	let best: string | undefined;
 	let bestScore = -1;
-	for (const key of config.byId.keys()) {
-		if (!patternMatches(key, modelId)) continue;
+	for (const key of keys) {
+		if (!key.includes("*") || !patternMatches(key, id)) continue;
 		const score = key.replace(/\*/g, "").length;
 		if (score > bestScore) {
-			bestKey = key;
+			best = key;
 			bestScore = score;
 		}
 	}
-	if (bestKey !== undefined) {
-		const { prefer, rate, optedOut } = entryParts(config.byId.get(bestKey));
+	return best;
+}
+
+function resolvePreference(modelId: string): ResolvedPreference {
+	const { stages } = currentPrefer();
+
+	// 1. First matching tier (exact key inside the tier, then best pattern).
+	for (const stage of stages) {
+		const key = stage.byId.has(modelId) ? modelId : bestPatternKey(stage.byId.keys(), modelId);
+		if (key === undefined) continue;
+		const { prefer, rate, optedOut } = entryParts(stage.byId.get(key));
+		if (optedOut) {
+			// Explicit empty list: no pin, no inherited rate, no deeper tier voice.
+			return { providers: [], cacheHitRate: rate, matchedBy: `${key} (${stage.name})` };
+		}
 		return {
 			providers: prefer ?? [],
-			cacheHitRate: optedOut ? rate : (rate ?? config.defaultCacheHitRate),
-			matchedBy: bestKey,
+			// Inline rate wins; a tier declaring a top-level rate covers its own hits;
+			// otherwise no rate (never inherit a rate from another tier's hit).
+			cacheHitRate: rate ?? (stage.declaredRate ? stage.defaultCacheHitRate : undefined),
+			matchedBy: `${key} (${stage.name})`,
 		};
 	}
 
-	if (config.defaultPrefer) {
-		return { providers: config.defaultPrefer, cacheHitRate: config.defaultCacheHitRate, matchedBy: "default" };
+	// 2. No entry hit: walk tiers for an explicit, non-null default.
+	for (const stage of stages) {
+		if (!stage.declaredDefault) continue;
+		if (stage.defaultPrefer) {
+			// Rate: the declaring tier's own top-level rate when it has one; else the
+			// first tier (in order) that declares a rate at all.
+			const rateOwner = stage.declaredRate ? stage : stages.find((entry) => entry.declaredRate);
+			return {
+				providers: stage.defaultPrefer,
+				cacheHitRate: rateOwner?.defaultCacheHitRate,
+				matchedBy: `default (${stage.name})`,
+			};
+		}
+		// declared null/empty ends the walk: explicitly no default on this and
+		// any weaker tier.
+		return { providers: [] };
 	}
 	return { providers: [] };
 }
@@ -596,6 +763,81 @@ async function fetchReceipt(jobId: string, key: string | undefined): Promise<Rec
 }
 
 // ---------------------------------------------------------------------------
+// Auth diagnosis: the exchange 401 text means "send a key or sign in" — it is
+// identical whether Pi sent nothing or sent a bad key. Probe an authenticated
+// endpoint (receipts, needs only read scope) with the key Pi resolved to say
+// which side of the wire is broken.
+// ---------------------------------------------------------------------------
+
+interface AuthProbeResult {
+	/** What pi itself resolved for `getProviderAuthStatus(PROVIDER_ID)`. */
+	piStatus: string;
+	/** Result of sending that key to the exchange. */
+	restStatus: string;
+	keyHint: string;
+	/** Present only when repair is required. */
+	recommendation?: string;
+}
+
+async function probeAuth(ctx: ExtensionContext): Promise<AuthProbeResult> {
+	let piStatus = "(status unavailable)";
+	try {
+		const status = ctx.modelRegistry.getProviderAuthStatus(PROVIDER_ID);
+		piStatus = status?.configured
+			? `configured${status.source ? ` (source: ${status.source})` : ""}`
+			: "no credential for this provider";
+	} catch {
+		// Keep the fallback string.
+	}
+
+	const key = await resolveExchangeKey(ctx);
+	if (!key) {
+		return {
+			piStatus,
+			restStatus: "not tested — pi resolved no key to send",
+			keyHint: "none",
+			recommendation: `Pi has no key for ${PROVIDER_ID}. Run /login, choose ${PROVIDER_NAME}, paste the key generated for this machine, then retry.`,
+		};
+	}
+
+	let restStatus: string;
+	try {
+		const response = await fetch(`${BASE_URL}/exchange/receipts?limit=1`, {
+			headers: { authorization: `Bearer ${key}`, accept: "application/json" },
+			signal: AbortSignal.timeout(RECEIPT_TIMEOUT_MS),
+		});
+		restStatus = `HTTP ${response.status} from GET /v1/exchange/receipts`;
+		if (response.status === 401) {
+			return {
+				piStatus,
+				restStatus,
+				keyHint: maskKey(key),
+				recommendation:
+					`The exchange rejected the key Pi resolved itself (401 invalid_api_key) — the key is wrong, revoked, or from a different workspace.\n` +
+					`  1. /logout (provider ${PROVIDER_ID})  2. /login and paste the NEW key generated on this machine.`,
+			};
+		}
+		if (response.status === 403) {
+			restStatus += " — key valid, but no read scope; cost receipts stay estimated (~)";
+		}
+	} catch (error) {
+		restStatus = `network error: ${error instanceof Error ? error.message : String(error)}`;
+	}
+
+	return { piStatus, restStatus, keyHint: maskKey(key) };
+}
+
+/** `sk-architect-9fG…ab12 (36 chars)` — compare keys across machines, never leak one. */
+function maskKey(key: string): string {
+	return `${key.slice(0, 16)}…${key.slice(-4)} (${key.length} chars)`;
+}
+
+function isAuthFailure(errorMessage?: string): boolean {
+	if (!errorMessage) return false;
+	return /(^|\D)401(\D|$)/.test(errorMessage) || /invalid_api_key|unknown or missing credential/i.test(errorMessage);
+}
+
+// ---------------------------------------------------------------------------
 // Cache (offline startup, and last-known-good list after a failed refresh)
 // ---------------------------------------------------------------------------
 
@@ -664,6 +906,29 @@ function createSessionTotals() {
 }
 
 let sessionTotals = createSessionTotals();
+
+/** One session's failure tally; a broken key otherwise looks like 15 identical 401s. */
+let exchangeRequestFailures = 0;
+let exchangeAuthFailures = 0;
+
+/** True at most once per session: session_start's auth probe and the message-level 401 warn must not double up. */
+let authWarnedThisSession = false;
+
+/** Notify once if the probe found a repairable auth problem. */
+async function warnAuthOnceNeeded(ctx: ExtensionContext): Promise<void> {
+	if (authWarnedThisSession) return;
+	try {
+		const probe = await probeAuth(ctx);
+		if (!probe.recommendation) return;
+		authWarnedThisSession = true;
+		ctx.ui.notify(
+			`Exchange auth problem (401 literal: \"unknown or missing credential\"):\n  pi: ${probe.piStatus}\n  exchange: ${probe.restStatus}\n  ${probe.recommendation}`,
+			"error",
+		);
+	} catch {
+		// The request path will show the same failure on its own.
+	}
+}
 
 function formatUsd(value: number): string {
 	if (!Number.isFinite(value) || value === 0) return "$0";
@@ -798,6 +1063,9 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionTotals = createSessionTotals();
+		exchangeRequestFailures = 0;
+		exchangeAuthFailures = 0;
+		authWarnedThisSession = false;
 		pendingJobs.length = 0;
 		pi.appendEntry(COST_ENTRY_TYPE, { kind: "session_reset", timestamp: Date.now() });
 		// The model runtime is built before extensions register providers, so the
@@ -806,6 +1074,19 @@ export default function (pi: ExtensionAPI) {
 			await ctx.modelRegistry.refresh({ allowNetwork: true, providers: [PROVIDER_ID] });
 		} catch {
 			// Keep the cached or fallback catalog on failure.
+		}
+		// Surface a broken key once at startup instead of one 401 per request.
+		void warnAuthOnceNeeded(ctx);
+	});
+
+	// Session ends (interactive exit or /reload): give a repeated-auth summary so a
+	// broken key is obvious before the prompt returns.
+	pi.on("session_shutdown", (_event, ctx) => {
+		if (exchangeAuthFailures > 0) {
+			ctx.ui.notify(
+				`Exchange: ${exchangeAuthFailures} of ${exchangeRequestFailures} requests failed authenticating (401). Run /exchange-auth to see which side failed.`,
+				"error",
+			);
 		}
 	});
 
@@ -849,7 +1130,25 @@ export default function (pi: ExtensionAPI) {
 		// A failed request (auth error, network error) reports no usage; it is not a billable call.
 		if (usage.totalTokens === 0 && cost.total === 0) {
 			if (message.stopReason === "error" && message.errorMessage) {
-				ctx.ui.notify(`Exchange request failed: ${message.errorMessage}`, "error");
+				exchangeRequestFailures += 1;
+				const authFailure = isAuthFailure(message.errorMessage);
+				if (authFailure) exchangeAuthFailures += 1;
+				if (authFailure && !authWarnedThisSession) {
+					// Distinguish "pi sent nothing" from "send a key that the exchange
+					// rejects": the exchange 401 text is identical for both cases.
+					authWarnedThisSession = true;
+					const probe = await probeAuth(ctx);
+					ctx.ui.notify(
+						`Exchange request failed: ${message.errorMessage}\n  pi: ${probe.piStatus}\n  exchange: ${probe.restStatus}` +
+						(probe.recommendation ? `\n  ${probe.recommendation}` : ""),
+						"error",
+					);
+				} else if (authFailure) {
+					ctx.ui.notify(`Exchange auth failed again (${exchangeAuthFailures} calls this session) — run /exchange-auth`, "error");
+				} else {
+					ctx.ui.notify(`Exchange request failed: ${message.errorMessage}`, "error");
+				}
+				return;
 			}
 			return;
 		}
@@ -982,23 +1281,57 @@ export default function (pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerCommand("exchange-prefer", {
-		description: "Show per-model provider preference and the file to edit",
-		handler: async (args, ctx) => {
-			const config = reloadPrefer();
-			const model = args.trim() || ctx.model?.id || "";
-			const lines: string[] = [`Preference source: ${config.source}`, `  file: ${preferFilePath()}${config.exists ? "" : " (not present)"}`];
+	pi.registerCommand("exchange-auth", {
+		description: "Diagnose a 401: compare the key Pi resolves with what the exchange accepts",
+		handler: async (_args, ctx) => {
+			ctx.ui.notify("Checking pi's credential, then the exchange…", "info");
+			try {
+				const probe = await probeAuth(ctx);
+				const lines = [
+					`Exchange key probe:`,
+					`  pi resolves: ${probe.piStatus}`,
+					`  key: ${probe.keyHint}`,
+					`  exchange says: ${probe.restStatus}`,
+				];
+				if (probe.recommendation) {
+					lines.push(`  ${probe.recommendation}`);
+				} else {
+					lines.push("  The key works — if requests still 401, the credential pi sends on requests differs from the one tested; run /login to re-record it.");
+				}
+				ctx.ui.notify(lines.join("\n"), probe.recommendation ? "warning" : "info");
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(`Exchange key probe failed: ${message}`, "error");
+			}
+		},
+	});
 
-			if (!config.exists) {
-				lines.push(`  env fallback active; create the file to pin per model, e.g.`);
+	pi.registerCommand("exchange-prefer", {
+		description: "Show per-model provider preference: user file, bundled defaults, env",
+		handler: async (args, ctx) => {
+			const state = reloadPrefer();
+			const model = args.trim() || ctx.model?.id || "";
+			const lines: string[] = ["Preference sources, strongest first:"];
+			lines.push(`  1. user file: ${state.userFile}${fs.existsSync(state.userFile) ? "" : " (not present)"}`);
+			lines.push(`  2. environment: ${envLayer ? envLayer.name : "(no preference env vars set)"}`);
+			lines.push(`  3. bundled: ${state.bundledFile ?? "(not found — shipped defaults unavailable)"}`);
+			lines.push(`     (bundled defaults ship with the package; they reach every machine via \`pi update --extensions\`)`);
+
+			for (const stage of state.stages) {
+				lines.push(`  ${stage.name}:`);
+				for (const [key, value] of stage.byId) {
+					const parts = entryParts(value);
+					const kind = parts.optedOut ? "(pinned off)" : JSON.stringify(parts.prefer ?? []);
+					lines.push(`    ${key} -> ${kind}${parts.rate !== undefined ? ` · cacheHitRate ${parts.rate}` : ""}`);
+				}
+				if (stage.declaredDefault) lines.push(`    default -> ${JSON.stringify(stage.defaultPrefer ?? null)}`);
+				if (stage.declaredRate) lines.push(`    cacheHitRate -> ${stage.defaultCacheHitRate}`);
+			}
+
+			if (state.stages.length <= 1 && state.stages[0]?.name.startsWith("environment")) {
+				lines.push("  create the user file to pin per model, e.g.");
 				lines.push(`  ${JSON.stringify({ cacheHitRate: 0.98, models: { "mimo-v2.6-flash": ["boundless", "marscompute"] } })}`);
 			}
-			for (const [key, value] of config.byId) {
-				const parts = entryParts(value);
-				lines.push(`  ${key} -> ${JSON.stringify(parts.prefer ?? [])}${parts.rate !== undefined ? ` · cacheHitRate ${parts.rate}` : ""}`);
-			}
-			lines.push(`  default -> ${JSON.stringify(config.defaultPrefer ?? null)}`);
-
 			if (model) {
 				const resolved = resolvePreference(model);
 				lines.push(
@@ -1067,14 +1400,16 @@ export default function (pi: ExtensionAPI) {
 		handler: async (args, ctx) => {
 			const requested = Number.parseInt(args.trim(), 10);
 			const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 100) : 10;
+			const hitRate = ctx.model ? resolvePreference(ctx.model.id).cacheHitRate : undefined;
 
 			const summary = [
 				`Exchange session: ${sessionTotals.calls} call${sessionTotals.calls === 1 ? "" : "s"} · ${formatUsd(sessionTotals.cost)} billed`,
 				`  from receipts ${sessionTotals.fromReceipt}/${sessionTotals.calls}${sessionTotals.fromReceipt < sessionTotals.calls ? ` (catalog estimate ${formatUsd(sessionTotals.estimated)})` : ""}`,
 				`  tokens in ${formatCount(sessionTotals.input)} / out ${formatCount(sessionTotals.output)} · cache reads ${formatCount(sessionTotals.cacheRead)}`,
+				`  failed requests ${exchangeRequestFailures}${exchangeAuthFailures > 0 ? ` — ${exchangeAuthFailures} were auth (401), run /exchange-auth` : exchangeRequestFailures > 0 ? " (not auth)" : ""}`,
 				`  log: ${agentFilePath(COST_LOG_FILE)}`,
 				`  cap header x-architect-cap-usd: ${capHeaderValue()}`,
-				`  cache hit rate: ${config.defaultCacheHitRate ?? "unset"} · source ${config.source}`,
+				`  cache hit rate${ctx.model ? ` for ${ctx.model.id}` : ""}: ${hitRate ?? "unset"} · ${currentPrefer().stages.length} layered source(s), see /exchange-prefer`,
 				`  key: ${(await resolveExchangeKey(ctx)) ? `resolved${authStatusNote(ctx)}` : `NOT SET — /login, models.json apiKey, or ${KEY_ENV}`}`,
 			];
 			if (sessionTotals.calls === 0) {

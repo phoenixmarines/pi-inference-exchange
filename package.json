@@ -1,6 +1,6 @@
 {
   "name": "pi-inference-exchange",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "type": "module",
   "description": "Inference AI Exchange (router.inference.ai.exchange) provider for the Pi coding agent: live model discovery from GET /v1/models, per-model provider preferences, and per-call cost logging with settled charges read from the receipt endpoint",
   "author": "PhoenixMarine",
@@ -23,6 +23,7 @@
   ],
   "files": [
     "extensions/",
+    "inference-exchange-prefer.json",
     "examples/",
     "README.md",
     "LICENSE"

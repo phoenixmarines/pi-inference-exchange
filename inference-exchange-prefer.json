@@ -1,0 +1,7 @@
+{
+  "cacheHitRate": 0.98,
+  "default": null,
+  "models": {
+    "mimo-v2.6-flash": ["boundless", "marscompute"]
+  }
+}
