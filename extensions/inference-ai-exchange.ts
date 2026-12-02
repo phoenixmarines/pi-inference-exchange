@@ -415,6 +415,7 @@ function existingBundledPrefer(): string | undefined {
 		if (!bundledPath) return undefined;
 	}
 	return bundledPath;
+}
 
 /** jiti gives extensions a data: URL; return undefined so a fallback applies. */
 function fileURLToPathSafe(url: unknown): string | undefined {
