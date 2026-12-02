@@ -1,0 +1,5 @@
+node_modules/
+*.tgz
+*.log
+jsconfig.tsbuildinfo
+.DS_Store
